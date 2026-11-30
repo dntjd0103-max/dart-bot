@@ -17,12 +17,15 @@ DART 대주주(임원·주요주주) 매수 알림
 
 import argparse
 import csv
+import html
 import os
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
+
+from enrich import enrich_alerts, won
 
 DART_API = "https://opendart.fss.or.kr/api"
 INSIDER_TYPE = "D002"  # 임원ㆍ주요주주특정증권등소유상황보고서
@@ -213,22 +216,48 @@ def signal_score(alert):
 
 # ---------- 출력 ----------
 
+def insider_block(a):
+    url = f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={a['rcept_no']}"
+    text = (
+        f"<b>{html.escape(a['corp_name'])}</b> ({a['stock_code']}, {a['market']})\n"
+        f"{html.escape(a['reporter'])} {html.escape(a['position'])}\n"
+        f"+{a['change_shares']:,}주 (지분 {a['change_rate']:+.2f}%p → {a['total_rate']:.2f}%)\n"
+        f"{signal_label(a)}\n"
+    )
+    if a.get("meaningful"):
+        price = a.get("avg_price")
+        amount = f", 평균 {price:,}원 · 약 {won(price * a['market_buy_shares'])}" if price else ""
+        text += f"📋 원문: 장내매수 +{a['market_buy_shares']:,}주{amount}\n"
+    if "verified" in a:
+        text += ("✅ 원문 추출값 = API 값\n" if a["verified"] else
+                 f"⚠️ 원문 합계 {a['llm_net_shares']:+,}주 ≠ API {a['change_shares']:+,}주 (원문 확인 필요)\n")
+    if a.get("comment"):
+        text += f"💬 {html.escape(a['comment'])}\n"
+    return text + f"<a href=\"{url}\">공시 원문</a>\n"
+
+
 def format_message(alerts, major_alerts, date_str):
     title = f"📈 <b>내부자 매수 알림</b> ({date_str[:4]}.{date_str[4:6]}.{date_str[6:]})\n"
     if not alerts and not major_alerts:
         return title + "\n오늘은 보유 주식이 늘어난 임원·주요주주 / 5% 대량보유 공시가 없습니다."
-    lines = [title, f"임원·주요주주 {len(alerts)}건 · 5% 대량보유 {len(major_alerts)}건\n"]
-    if alerts:
-        lines.append("━━ <b>임원·주요주주 매수</b> ━━\n")
-    for a in alerts:
-        url = f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={a['rcept_no']}"
-        lines.append(
-            f"<b>{a['corp_name']}</b> ({a['stock_code']}, {a['market']})\n"
-            f"{a['reporter']} {a['position']}\n"
-            f"+{a['change_shares']:,}주 (지분 {a['change_rate']:+.2f}%p → {a['total_rate']:.2f}%)\n"
-            f"{signal_label(a)}\n"
-            f"<a href=\"{url}\">공시 원문</a>\n"
-        )
+    meaningful = [a for a in alerts if a.get("meaningful")]
+    low = [a for a in alerts if a.get("meaningful") is False]
+    unchecked = [a for a in alerts if "meaningful" not in a]
+
+    lines = [title, f"임원·주요주주 {len(alerts)}건 (장내매수 {len(meaningful)}건) · "
+                    f"5% 대량보유 {len(major_alerts)}건\n"]
+    if meaningful:
+        lines.append("━━ <b>🎯 의미 있는 장내매수</b> ━━\n")
+        lines.extend(insider_block(a) for a in meaningful)
+    if unchecked:
+        lines.append("━━ <b>임원·주요주주 매수 (원문 미분석)</b> ━━\n")
+        lines.extend(insider_block(a) for a in unchecked)
+    if low:
+        lines.append("━━ <b>의미 낮음 (장내매수 아님)</b> ━━\n")
+        lines.append("\n".join(
+            f"· {html.escape(a['corp_name'])} {html.escape(a['reporter'])} "
+            f"+{a['change_shares']:,}주 — {html.escape(a['llm_categories'])}"
+            for a in low) + "\n")
     if major_alerts:
         lines.append("━━ <b>5% 대량보유 증가</b> ━━\n")
     for a in major_alerts:
@@ -276,7 +305,7 @@ def save_log(alerts):
             existing = {(r["rcept_no"], r["reporter"]) for r in csv.DictReader(f)}
     new_file = not LOG_PATH.exists()
     with LOG_PATH.open("a", newline="", encoding="utf-8-sig") as f:
-        writer = csv.DictWriter(f, fieldnames=fields)
+        writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
         if new_file:
             writer.writeheader()
         for a in alerts:
@@ -309,6 +338,13 @@ def run(date_str, api_key, dry_run=False):
 
     alerts.sort(key=signal_score, reverse=True)
     major_alerts.sort(key=lambda a: a["change_rate"], reverse=True)
+
+    # 원문 LLM 분석: GEMINI_API_KEY가 있을 때만 (없으면 예전과 똑같이 동작)
+    gemini_key = os.environ.get("GEMINI_API_KEY")
+    if gemini_key and alerts:
+        print("공시 원문 LLM 분석 중...")
+        enrich_alerts(alerts, api_key, gemini_key, signal_label=signal_label)
+
     message = format_message(alerts, major_alerts, date_str)
     print(message)
 
